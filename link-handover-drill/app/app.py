@@ -3,6 +3,7 @@
 路由：
   GET  /            演练页面
   POST /api/simulate  提交参数，返回完整确定性时间线
+                      （切换时限按请求中的整数毫秒精确裁决）
   GET  /api/health    健康检查（容器用）
 """
 
@@ -48,17 +49,36 @@ PRESETS = {
 }
 
 
+def _parse_int(value: object) -> int:
+    """严格解析整数毫秒：接受整数、整值浮点与纯数字字符串，
+    拒绝 1099.5 这类会被静默取整的输入，保证按输入值裁决。"""
+    if isinstance(value, bool):
+        raise ValueError
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value.is_integer():
+            return int(value)
+        raise ValueError
+    if isinstance(value, str):
+        text = value.strip()
+        body = text[1:] if text[:1] in "+-" else text
+        if body.isdigit():
+            return int(text)
+    raise ValueError
+
+
 def _validate_payload(data: dict) -> tuple[dict | None, str | None]:
     """校验并归一化请求参数。"""
     if not isinstance(data, dict):
         return None, "请求体必须是 JSON 对象"
     try:
-        moving_stream = int(data.get("moving_stream", 1))
-        delay_l1_ms = int(data.get("delay_l1_ms"))
-        delay_l2_ms = int(data.get("delay_l2_ms"))
-        deadline_ms = int(data.get("deadline_ms"))
+        moving_stream = _parse_int(data.get("moving_stream", 1))
+        delay_l1_ms = _parse_int(data.get("delay_l1_ms"))
+        delay_l2_ms = _parse_int(data.get("delay_l2_ms"))
+        deadline_ms = _parse_int(data.get("deadline_ms"))
     except (TypeError, ValueError):
-        return None, "延时、时限和流编号必须为整数"
+        return None, "延时、时限和流编号必须为整数（时限精确到整数毫秒）"
 
     if moving_stream not in (1, 2):
         return None, "只能选择流 1 或流 2"
@@ -70,7 +90,10 @@ def _validate_payload(data: dict) -> tuple[dict | None, str | None]:
         if not (lo <= val <= hi):
             return None, f"{name} 需在 {lo}–{hi} ms 之间（当前 {val}）"
 
-    packets = int(data.get("packets_per_stream", DEFAULT_PACKETS))
+    try:
+        packets = _parse_int(data.get("packets_per_stream", DEFAULT_PACKETS))
+    except (TypeError, ValueError):
+        return None, "每条流的报文数必须为整数"
     if not (1 <= packets <= 50):
         return None, "每条流的报文数需在 1–50 之间"
 

@@ -120,16 +120,11 @@ function setupScene() {
 
   // ---- 总览
   const mv = result.streams.find((s) => s.is_moving);
-  const outcomeBadge = mv.handover_outcome === "success"
-    ? '<span class="badge success">切换成功</span>'
-    : mv.handover_outcome === "rollback"
-      ? '<span class="badge rollback">超时回退</span>'
-      : '<span class="badge pending">进行中</span>';
   $("#overview").innerHTML = `
     <div class="metric"><b>流 ${mv.sid}：${mv.old_link} → ${mv.new_link}</b><span>被迁移的备份流</span></div>
-    <div class="metric"><b>${outcomeBadge}</b><span>切换结果（回放结束落定）</span></div>
+    <div class="metric"><b id="outcome-badge"><span class="badge pending">进行中</span></b><span>切换结果（随时间线落定）</span></div>
     <div class="metric"><b>L1 ${cfg.delay_l1_ms}ms / L2 ${cfg.delay_l2_ms}ms</b><span>两条链路单向延时</span></div>
-    <div class="metric"><b>时限 ${cfg.deadline_ms}ms · 窗口上限 ${cfg.new_link_cap}</b><span>切换从 ${cfg.handover_start_ms}ms 开始</span></div>`;
+    <div class="metric"><b>时限 ${cfg.deadline_ms}ms（截止 ${cfg.deadline_end_ms}ms）· 窗口上限 ${cfg.new_link_cap}</b><span>切换从 ${cfg.handover_start_ms}ms 开始</span></div>`;
 
   // ---- 泳道：每条流两行（L1/L2）
   const lanes = $("#lanes");
@@ -206,52 +201,44 @@ function seek(nowMs) {
 }
 
 // ------------------------------------------------------------ 事件应用
-function pktKey(stream, seq) { return `${stream}-${seq}`; }
+// 报文副本以 (流, 编号, 尝试方式) 为键：回退后同一编号的旧链补发与
+// 迟到的“新链试发”副本是两个独立对象，避免迟到副本把补发标记成丢弃。
+function pktKey(stream, seq, attempt) { return `${stream}-${seq}-${attempt}`; }
 
 function applyEvent(ev) {
   switch (ev.type) {
     case "send": {
-      const key = pktKey(ev.stream, ev.seq);
-      if (!packets.has(key)) {
-        packets.set(key, {
-          stream: ev.stream, seq: ev.seq,
-          link: ev.link, attempt: ev.attempt,
-          sendMs: ev.ts, arriveMs: ev.arrive_ms,
-          state: "inflight", el: null,
-        });
-      } else {
-        // 同一编号重传（回退补发）：重建为旧链在途报文
-        packets.set(key, {
-          stream: ev.stream, seq: ev.seq,
-          link: ev.link, attempt: ev.attempt,
-          sendMs: ev.ts, arriveMs: ev.arrive_ms,
-          state: "inflight", el: null,
-        });
-      }
+      const key = pktKey(ev.stream, ev.seq, ev.attempt);
+      packets.set(key, {
+        stream: ev.stream, seq: ev.seq,
+        link: ev.link, attempt: ev.attempt,
+        sendMs: ev.ts, arriveMs: ev.arrive_ms,
+        state: "inflight", el: null,
+      });
       blockedSeqs.delete(key);
       break;
     }
     case "packet_arrive": {
-      const p = packets.get(pktKey(ev.stream, ev.seq));
+      const p = packets.get(pktKey(ev.stream, ev.seq, ev.attempt));
       if (p) p.state = "held";
       break;
     }
     case "deliver": {
-      const p = packets.get(pktKey(ev.stream, ev.seq));
+      const p = packets.get(pktKey(ev.stream, ev.seq, ev.attempt));
       if (p) p.state = "delivered";
       addDeliveryChip(ev);
       break;
     }
     case "packet_discard": {
-      const p = packets.get(pktKey(ev.stream, ev.seq));
-      if (p) {
+      const p = packets.get(pktKey(ev.stream, ev.seq, ev.attempt));
+      if (p && p.state !== "delivered") {
         p.state = "discarded";
         p.link = ev.link;
       }
       break;
     }
     case "send_blocked":
-      ev.window.forEach((seq) => blockedSeqs.add(pktKey(ev.stream, seq)));
+      ev.window.forEach((seq) => blockedSeqs.add(pktKey(ev.stream, seq, "new-trial")));
       break;
     case "handover_start":
     case "handover_success":
@@ -290,11 +277,11 @@ function logRow(ev) {
   } else if (ev.type === "send_blocked") {
     msg += `：窗口内 ${ev.window.join(",")}，等待交付腾出窗口`;
   } else if (ev.type === "handover_start") {
-    msg += `：${who}${ev.old_link} → ${ev.new_link}，旧链最后编号 #${ev.last_old_seq}，时限 ${ev.deadline_ms}ms`;
+    msg += `：${who}${ev.old_link} → ${ev.new_link}，旧链最后编号 #${ev.last_old_seq}，时限 ${ev.deadline_ms}ms（截止 ${ev.deadline_end_ms}ms）`;
   } else if (ev.type === "handover_success") {
     msg += `：旧链 ${ev.old_link} 在途报文全部交付，新链缓存 [${ev.held_new_packets.join(",")}] 放行`;
   } else if (ev.type === "handover_timeout") {
-    msg += `：旧链未在 ${ev.deadline_ms}ms 内排空，补发 [${ev.resend_seqs.join(",")}]，新链副本丢弃`;
+    msg += `：旧链未在 ${ev.deadline_end_ms}ms（开始 + ${ev.deadline_ms}ms）前交齐，补发 [${ev.resend_seqs.join(",")}]，新链副本丢弃`;
   } else if (ev.type === "stream_done") {
     msg += `：共 ${ev.delivered} 包`;
   }
@@ -374,14 +361,24 @@ function renderMeters(nowMs) {
   $("#cap-meter").textContent = `${live}/${CAP}`;
   $("#cap-meter").style.color = live >= CAP ? "var(--bad)" : "";
 
-  // 时限倒计时（切换开始后）
+  // 时限倒计时（切换开始后）：时限按整数毫秒，落定时间以接口返回为准
   const start = cfg.handover_start_ms;
   const mv = result.streams.find((s) => s.is_moving);
+  const badge = $("#outcome-badge");
   if (nowMs < start) {
     $("#deadline-meter").textContent = `未开始（${start - Math.round(nowMs)}ms 后切换）`;
-  } else if (mv.handover_ms !== null && nowMs >= mv.handover_ms) {
+  } else if (mv.handover_ms === null) {
+    // 迁移流在切换开始前就已全部交付：接口不发生切换判定，页面如实显示
+    $("#deadline-meter").textContent = "未发生切换（该流在切换前已全部交付）";
+    if (badge) badge.innerHTML = '<span class="badge pending">无切换</span>';
+  } else if (nowMs >= mv.handover_ms) {
     $("#deadline-meter").textContent =
       `已于 ${mv.handover_ms}ms 落定：${mv.handover_outcome === "success" ? "成功" : "回退"}`;
+    if (badge) {
+      badge.innerHTML = mv.handover_outcome === "success"
+        ? '<span class="badge success">切换成功</span>'
+        : '<span class="badge rollback">超时回退</span>';
+    }
   } else {
     const remain = cfg.deadline_ms - (nowMs - start);
     $("#deadline-meter").textContent = Math.max(0, Math.round(remain)) + " ms";

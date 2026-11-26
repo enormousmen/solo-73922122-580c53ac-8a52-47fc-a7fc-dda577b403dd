@@ -12,7 +12,8 @@
   <p class="sub">
     备份流 make-before-break 迁移 · 旧链排空后才放行新链 ·
     新链未交付上限 <b>{{ cap }}</b> 包（满额仅暂停本流）·
-    超时回退旧链补发、丢弃新链迟到副本 · 按编号交付、每包恰好一次
+    超时回退旧链补发、丢弃新链迟到副本 · 按编号交付、每包恰好一次 ·
+    切换时限按整数毫秒精确裁决
   </p>
 </header>
 
@@ -34,7 +35,7 @@
           <input type="number" id="delay_l2_ms" min="{{ delay_min }}" max="{{ delay_max }}" step="50" value="150" required>
         </label>
         <label>切换时限 (ms)
-          <input type="number" id="deadline_ms" min="{{ deadline_min }}" max="{{ deadline_max }}" step="100" value="1200" required>
+          <input type="number" id="deadline_ms" min="{{ deadline_min }}" max="{{ deadline_max }}" step="1" value="1200" required>
         </label>
         <label>迁移哪条流
           <select id="moving_stream">

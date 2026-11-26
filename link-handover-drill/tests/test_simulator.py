@@ -87,7 +87,7 @@ def test_rollback_resends_and_discards_new_copies():
     reasons = " ".join(d["reason"] for d in result["discards"])
     assert "新链" in reasons
 
-    # 切换时限语义：结果落定时间 = 开始 + 时限（取整 tick）
+    # 切换时限语义：回退落定时间 = 开始 + 时限（按整数毫秒精确）
     ho = result["handover"]
     expected_finish = ho["handover_start_ms"] + result["config"]["deadline_ms"]
     assert ho["finish_ms"] == expected_finish
@@ -104,6 +104,59 @@ def test_late_new_link_copy_after_rollback_is_discarded():
     late = [d for d in result["discards"] if "迟到" in d["reason"]]
     assert late, "回退后到达的新链迟到副本应被丢弃"
     assert all(d["link"] == "L2" for d in late)
+
+
+# ------------------------------------------------- 2b. 时限按整数毫秒裁决
+def test_deadline_boundary_is_exact_to_one_ms():
+    """同一组参数、时限相差 1ms：700ms 恰好到点交齐算成功，699ms 回退。"""
+    ok = run_simulation(delay_l1_ms=900, delay_l2_ms=100,
+                        deadline_ms=700, moving_stream=1)
+    late = run_simulation(delay_l1_ms=900, delay_l2_ms=100,
+                          deadline_ms=699, moving_stream=1)
+
+    assert ok["handover"]["outcome"] == "success"
+    assert ok["handover"]["finish_ms"] == 1100          # 旧链恰好在截止毫秒交齐
+    assert late["handover"]["outcome"] == "rollback"
+    # 回退落在“开始 + 时限”这一毫秒，而不是最近的 tick 边界
+    assert late["handover"]["finish_ms"] == 400 + 699 == 1099
+    assert late["handover"]["deadline_end_ms"] == 1099
+
+    timeout_ev = [e for e in late["events"] if e["type"] == "handover_timeout"]
+    assert [e["ts"] for e in timeout_ev] == [1099]
+
+    # 回退后旧链在截止毫秒之后才到的原发报文仍按编号交付，且只交一次
+    assert_complete_in_order(ok)
+    assert_complete_in_order(late)
+
+
+def test_success_timeline_orders_last_old_then_success_then_new():
+    """时间线必须先记旧链最后一包交付，再记切换成功，再记新链交付。"""
+    result = run_simulation(delay_l1_ms=900, delay_l2_ms=100,
+                            deadline_ms=700, moving_stream=1)
+    assert result["handover"]["outcome"] == "success"
+    mv = result["streams"][0]
+    ts = result["handover"]["finish_ms"]
+
+    old_deliveries = [e for e in result["events"]
+                      if e["type"] == "deliver" and e["stream"] == 1
+                      and e["link"] == mv["old_link"]]
+    success_idx = next(i for i, e in enumerate(result["events"])
+                       if e["type"] == "handover_success")
+    new_at_success = [e for e in result["events"][success_idx + 1:]
+                      if e["type"] == "deliver" and e["stream"] == 1
+                      and e["ts"] == ts]
+    assert new_at_success, "切换成功时应同毫秒放行已到的新链报文"
+
+    last_old_idx = next(i for i, e in enumerate(result["events"])
+                        if e is old_deliveries[-1])
+    first_new_idx = next(i for i, e in enumerate(result["events"])
+                         if e is new_at_success[0])
+    assert last_old_idx < success_idx < first_new_idx
+    assert old_deliveries[-1]["ts"] == ts
+
+    # 切换成功事件列出的“已到、等待放行”正是同一毫秒交付的新链编号
+    success_ev = result["events"][success_idx]
+    assert success_ev["held_new_packets"] == [e["seq"] for e in new_at_success]
 
 
 # --------------------------------------------------------------- 3. 窗口
@@ -156,6 +209,9 @@ def test_non_moving_stream_never_uses_other_link():
     (300, 300, 100, 1),
     (200, 150, 1200, 2),   # 迁移流 2：L2 → L1
     (900, 100, 600, 2),
+    (900, 100, 674, 1),   # 截止毫秒落在两个 tick 之间：1074ms 精确回退
+    (900, 100, 675, 1),
+    (900, 100, 701, 1),   # 非整 tick 时限下仍按毫秒裁出成功
 ])
 def test_ordering_invariant_holds_for_all_params(d1, d2, deadline, sid):
     result = run_simulation(d1, d2, deadline, moving_stream=sid)
@@ -164,6 +220,16 @@ def test_ordering_invariant_holds_for_all_params(d1, d2, deadline, sid):
     tss = [e["ts"] for e in result["events"]]
     assert tss == sorted(tss)
     assert result["max_ts"] > 0
+    # 成功/回退与“旧链最后一包是否在截止毫秒前交齐”严格一致
+    cfg = result["config"]
+    mv = result["streams"][sid - 1]
+    old_delivery = [d for d in result["delivery"][str(sid)]
+                    if d["link"] == mv["old_link"]]
+    drained_at = old_delivery[-1]["ts"] if old_delivery else 0
+    expected = ("success"
+                if drained_at <= cfg["deadline_end_ms"] else "rollback")
+    assert result["handover"]["outcome"] == expected, (
+        f"旧链最后一包 {drained_at}ms，截止 {cfg['deadline_end_ms']}ms")
 
 
 def test_small_stream_single_packet():
@@ -180,6 +246,14 @@ def test_invalid_moving_stream():
 def test_invalid_delay():
     with pytest.raises(ValueError):
         run_simulation(-1, 150, 1200, moving_stream=1)
+
+
+def test_deadline_is_not_quantized_to_tick():
+    """时限按输入毫秒裁决，但链路延时仍按 50ms 步进（不要求输入整倍数）。"""
+    result = run_simulation(175, 150, 1199, moving_stream=1)
+    assert result["link_delay_ticks"]["L1"] == 4     # 175ms → 200ms（4 tick）
+    assert result["config"]["deadline_ms"] == 1199
+    assert_complete_in_order(result)
 
 
 # --------------------------------------------------------------- 6. API
@@ -220,6 +294,43 @@ def test_api_rejects_bad_params(client):
         "deadline_ms": 1200, "moving_stream": 1})
     assert resp.status_code == 400
     assert "error" in resp.get_json()
+
+
+def test_api_rejects_fractional_deadline(client):
+    """时限不得被静默取整：1099.5 必须拒绝，整数毫秒原样裁决。"""
+    resp = client.post("/api/simulate", json={
+        "delay_l1_ms": 900, "delay_l2_ms": 100,
+        "deadline_ms": 1099.5, "moving_stream": 1})
+    assert resp.status_code == 400
+    assert "整数" in resp.get_json()["error"]
+
+    ok = client.post("/api/simulate", json={
+        "delay_l1_ms": 900, "delay_l2_ms": 100,
+        "deadline_ms": 1.099e3, "moving_stream": 1})
+    assert ok.status_code == 200
+    assert ok.get_json()["config"]["deadline_ms"] == 1099
+
+
+def test_api_one_ms_deadline_difference(client):
+    """网页按整数毫秒设时限，/api/simulate 用输入值裁决：700 成功、699 回退。"""
+    def call(deadline):
+        resp = client.post("/api/simulate", json={
+            "delay_l1_ms": 900, "delay_l2_ms": 100,
+            "deadline_ms": deadline, "moving_stream": 1})
+        assert resp.status_code == 200
+        return resp.get_json()
+
+    ok, late = call(700), call(699)
+    assert ok["handover"]["outcome"] == "success"
+    assert ok["handover"]["finish_ms"] == 1100
+    assert late["handover"]["outcome"] == "rollback"
+    assert late["handover"]["finish_ms"] == 1099
+    # 页面倒计时读取同一组字段，回放与接口结果一致
+    for data in (ok, late):
+        assert data["config"]["deadline_end_ms"] == 400 + data["config"]["deadline_ms"]
+        assert data["handover"]["finish_ms"] == data["handover"]["deadline_end_ms"]
+        assert data["timeline"] == data["events"]
+        assert all(c["ok"] for c in data["checks"])
 
 
 def test_api_rejects_bad_stream(client):

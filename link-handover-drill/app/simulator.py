@@ -20,14 +20,16 @@
 4. 无论切换成功还是回退，接收端都必须把每条流的全部报文按编号、每包
    恰好一次交给应用（in-order + exactly-once，由重排序缓存和去重保证）。
 
-时间模型：离散 tick，TICK_MS 毫秒一个 tick；每条链路的延时按 tick 取整，
-同一 tick 内先处理报文到达，再处理发送，保证“到达 → 交付 → 释放窗口”
-的顺序确定、可复现。
+时间模型：离散 tick，TICK_MS 毫秒一个 tick；发包节奏与链路延时都落在 tick
+边界上（链路延时按 50ms 步进）。**切换时限是整数毫秒，按输入值精确裁决**：
+旧链最后一包在 `开始 + 时限` 毫秒之前（含恰好到点）交付即成功；否则就在
+该毫秒回退。同一 tick 内固定为「到达 → 旧链交付 → 切换判定（成功时先记
+成功再放行新链缓存）→ 发送」，保证“到达 → 交付 → 释放窗口”的顺序确定、
+可复现。
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -71,7 +73,7 @@ class _StreamState:
     resend_queue: list[int] = field(default_factory=list)          # 回退后待补发编号
     finished: bool = False                      # 是否已全部交付
     handover_outcome: str | None = None         # success / rollback
-    handover_tick: int | None = None           # 结果落定的 tick
+    handover_ms: int | None = None              # 结果落定的精确毫秒
     delivered_count: int = 0
 
 
@@ -98,7 +100,7 @@ def run_simulation(
     for name, val in (("delay_l1_ms", delay_l1_ms),
                       ("delay_l2_ms", delay_l2_ms),
                       ("deadline_ms", deadline_ms)):
-        if not isinstance(val, int) or val <= 0:
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
             raise ValueError(f"{name} 必须为正整数（毫秒）")
     if packets_per_stream < 1:
         raise ValueError("packets_per_stream 至少为 1")
@@ -107,7 +109,9 @@ def run_simulation(
         "L1": _delay_to_ticks(delay_l1_ms),
         "L2": _delay_to_ticks(delay_l2_ms),
     }
-    deadline_ticks = max(1, int(round(deadline_ms / TICK_MS)))
+    # 时限不做 tick 取整：输入多少毫秒，就按多少毫秒裁决。
+    handover_start_ms = HANDOVER_START_TICK * TICK_MS
+    deadline_end_ms = handover_start_ms + deadline_ms
 
     # 两条连续编号的内置样例流
     streams: dict[int, _StreamState] = {}
@@ -125,6 +129,7 @@ def run_simulation(
     events: list[dict[str, Any]] = []      # 时间线事件
     handover_start_tick = HANDOVER_START_TICK
     handover_started = False
+    mv = streams[moving_stream]
 
     def ev(ts: int, kind: str, stream: int | None = None, **extra: Any) -> None:
         entry = {"ts": ts, "tick": ts // TICK_MS, "type": kind}
@@ -133,6 +138,48 @@ def run_simulation(
         entry.update(extra)
         events.append(entry)
 
+    def deliver_in_order(st: _StreamState, at_ms: int,
+                         limit: int | None = None) -> list[int]:
+        """按编号交付到应用，返回本次交付的编号。
+
+        切换期间 limit=last_old_seq：新链报文即使已到也留在缓存里，等切换
+        成功事件之后再放行，保证时间线顺序“旧链最后一包 → 切换成功 → 新链”。
+        """
+        lim = packets_per_stream if limit is None else limit
+        delivered: list[int] = []
+        while st.receiver_next in st.hold and st.receiver_next <= lim:
+            seq = st.receiver_next
+            meta = st.hold.pop(seq)
+            st.delivered_count += 1
+            st.receiver_next += 1
+            st.new_undelivered.discard(seq)   # 交付即释放新链窗口
+            ev(at_ms, "deliver", st.sid, seq=seq, link=meta["link"],
+               attempt=meta["attempt"])
+            delivered.append(seq)
+        if not st.finished and st.receiver_next > packets_per_stream:
+            st.finished = True
+            ev(at_ms, "stream_done", st.sid, delivered=st.delivered_count)
+        return delivered
+
+    def do_rollback(at_ms: int) -> None:
+        """在 at_ms 回退：作废新链缓存，未交付试发编号排队交旧链补发。"""
+        purged = sorted(mv.new_undelivered)
+        for seq in purged:
+            meta = mv.hold.pop(seq, None)
+            if meta is not None:
+                ev(at_ms, "packet_discard", mv.sid, seq=seq,
+                   link=mv.new_link, attempt="new-trial",
+                   reason="超时回退：作废新链缓存中未交付报文")
+        mv.resend_queue = list(purged)
+        mv.new_undelivered.clear()
+        mv.phase = PHASE_ROLLBACK
+        mv.handover_outcome = "rollback"
+        mv.handover_ms = at_ms
+        ev(at_ms, "handover_timeout", mv.sid,
+           old_link=mv.old_link, new_link=mv.new_link,
+           deadline_ms=deadline_ms, deadline_end_ms=deadline_end_ms,
+           resend_seqs=purged)
+
     # ------------------------------------------------------------ 主循环
     for tick in range(MAX_TICKS):
         ts = tick * TICK_MS
@@ -140,13 +187,17 @@ def run_simulation(
         # 1) 切换开始（仅一次）
         if not handover_started and tick >= handover_start_tick:
             handover_started = True
-            mv = streams[moving_stream]
             mv.phase = PHASE_HANDOVER
             mv.last_old_seq = mv.next_seq - 1
             ev(ts, "handover_start", mv.sid,
               old_link=mv.old_link, new_link=mv.new_link,
-              deadline_ms=deadline_ms, cap=NEW_LINK_CAP,
-              last_old_seq=mv.last_old_seq)
+              deadline_ms=deadline_ms, deadline_end_ms=deadline_end_ms,
+              cap=NEW_LINK_CAP, last_old_seq=mv.last_old_seq)
+
+        # 1b) 时限换成毫秒后可能落在两个 tick 之间。此时本 tick 的到达与交付
+        #     都已晚于时限，必须先在“开始 + 时限”那一毫秒回退，再处理本 tick。
+        if handover_started and mv.phase == PHASE_HANDOVER and ts > deadline_end_ms:
+            do_rollback(deadline_end_ms)
 
         # 2) 到达处理：本 tick 到期的在途报文
         arrivals = [p for p in in_flight if p["arrive_tick"] == tick]
@@ -176,51 +227,33 @@ def run_simulation(
                attempt=pkt["attempt"])
 
         # 3) 接收端按编号交付（in-order + exactly-once）
+        #    切换中只放行旧链编号；新链报文留在缓存，待成功事件后统一放行。
         for st in streams.values():
-            while st.receiver_next in st.hold:
-                seq = st.receiver_next
-                meta = st.hold.pop(seq)
-                st.delivered_count += 1
-                st.receiver_next += 1
-                st.new_undelivered.discard(seq)   # 交付即释放新链窗口
-                ev(ts, "deliver", st.sid, seq=seq, link=meta["link"],
-                   attempt=meta["attempt"])
-            if not st.finished and st.receiver_next > packets_per_stream:
-                st.finished = True
-                ev(ts, "stream_done", st.sid, delivered=st.delivered_count)
+            limit = (st.last_old_seq
+                     if st.is_moving and st.phase == PHASE_HANDOVER else None)
+            deliver_in_order(st, ts, limit)
 
-        # 4) 切换判定：成功（旧链排空）优先于超时
-        mv = streams[moving_stream]
+        # 4) 切换判定：旧链最后一包在时限内（含恰好到点）交付即成功
         if handover_started and mv.phase == PHASE_HANDOVER:
             old_drained = mv.receiver_next > mv.last_old_seq
-            # 时限到点（elapsed >= deadline）即判超时；排空优先，同 tick 排空算成功
-            timed_out = (tick - handover_start_tick) >= deadline_ticks
             if old_drained:
-                # 旧链在途报文已全部按编号交付 → 放行新链缓存，切换成功
                 mv.phase = PHASE_SUCCESS
                 mv.handover_outcome = "success"
-                mv.handover_tick = tick
+                mv.handover_ms = ts
+                # 列出此刻已到、即将在同一毫秒按编号放行的新链报文
+                held_new: list[int] = []
+                nxt = mv.receiver_next
+                while nxt in mv.hold:
+                    held_new.append(nxt)
+                    nxt += 1
                 ev(ts, "handover_success", mv.sid,
                    new_link=mv.new_link, old_link=mv.old_link,
-                   held_new_packets=sorted(mv.new_undelivered))
-            elif timed_out:
-                # 超时 → 回退旧链：作废新链缓存，未交付试发报文排队补发
-                purged = sorted(mv.new_undelivered)
-                for seq in purged:
-                    st_hold = mv.hold.pop(seq, None)
-                    if st_hold is not None:
-                        ev(ts, "packet_discard", mv.sid, seq=seq,
-                           link=mv.new_link, attempt="new-trial",
-                           reason="超时回退：作废新链缓存中未交付报文")
-                mv.resend_queue = list(purged)
-                mv.new_undelivered.clear()
-                mv.phase = PHASE_ROLLBACK
-                mv.handover_outcome = "rollback"
-                mv.handover_tick = tick
-                ev(ts, "handover_timeout", mv.sid,
-                   old_link=mv.old_link, new_link=mv.new_link,
-                   deadline_ms=deadline_ms,
-                   resend_seqs=purged)
+                   handover_ms=ts, held_new_packets=held_new)
+                # 同一毫秒、按编号放行当时已到的新链报文
+                deliver_in_order(mv, ts)
+            elif ts >= deadline_end_ms:
+                # 时限整毫秒且正好落在 tick 上
+                do_rollback(ts)
 
         # 5) 全部交付即结束
         if all(st.finished for st in streams.values()):
@@ -303,7 +336,7 @@ def run_simulation(
     result = _build_result(
         streams, events, delivery_log, discard_log,
         link_delay, delay_l1_ms, delay_l2_ms,
-        deadline_ms, deadline_ticks, moving_stream,
+        deadline_ms, moving_stream,
         packets_per_stream, handover_start_tick,
     )
     return result
@@ -318,7 +351,6 @@ def _build_result(
     delay_l1_ms: int,
     delay_l2_ms: int,
     deadline_ms: int,
-    deadline_ticks: int,
     moving_stream: int,
     packets_per_stream: int,
     handover_start_tick: int,
@@ -341,23 +373,25 @@ def _build_result(
         check(f"流{sid} 按编号交付且每包一次", ok,
               f"交付编号序列: {seqs}")
 
-    # 切换成功时：旧链报文必须全部先于新链报文交付（新链放行前旧链已排空）
+    # 切换成功时：旧链报文必须全部先于新链报文交付（新链放行前旧链已排空），
+    # 且时间线顺序必须是「旧链最后一包 → 切换成功 → 新链报文」。
     mv = streams[moving_stream]
     order_ok = True
     order_detail = "未发生迁移判定"
     if mv.handover_outcome == "success":
-        first_new = next((e["tick"] for e in per_stream[moving_stream]
+        first_new = next((e["ts"] for e in per_stream[moving_stream]
                           if e["link"] == mv.new_link), None)
-        last_old = max((e["tick"] for e in per_stream[moving_stream]
+        last_old = max((e["ts"] for e in per_stream[moving_stream]
                         if e["link"] == mv.old_link), default=-1)
         if first_new is None:
             # 切换前报文已全部发完并交付，没有新链报文——合法情形
             order_ok = True
             order_detail = "无新链报文（切换前该流已全部发完）"
         else:
-            order_ok = last_old <= first_new
-            order_detail = (f"旧链最后交付 tick={last_old}，"
-                            f"新链最早交付 tick={first_new}")
+            order_ok = last_old <= mv.handover_ms <= first_new
+            order_detail = (f"旧链最后交付 {last_old}ms，"
+                            f"切换成功 {mv.handover_ms}ms，"
+                            f"新链最早交付 {first_new}ms")
     elif mv.handover_outcome == "rollback":
         # 回退后应用不应再收到任何新链交付
         new_after = [e for e in per_stream[moving_stream] if e["link"] == mv.new_link]
@@ -367,7 +401,8 @@ def _build_result(
 
     # 回退场景：被丢弃的都是新链路副本，且每个未交付试发编号都经旧链补发
     rollback_ok = True
-    rollback_detail = "本场景为切换成功"
+    rollback_detail = ("未发生迁移判定" if mv.handover_outcome is None
+                       else "本场景为切换成功")
     if mv.handover_outcome == "rollback":
         bad_discard = [d for d in discard_log if d["link"] != mv.new_link]
         resent = {e["seq"] for e in events
@@ -396,19 +431,20 @@ def _build_result(
           f"窗口峰值={peak}")
 
     overall = all(c["ok"] for c in checks)
+    handover_start_ms = handover_start_tick * TICK_MS
 
     return {
         "config": {
             "delay_l1_ms": delay_l1_ms,
             "delay_l2_ms": delay_l2_ms,
             "deadline_ms": deadline_ms,
-            "deadline_ticks": deadline_ticks,
+            "deadline_end_ms": handover_start_ms + deadline_ms,
             "moving_stream": moving_stream,
             "packets_per_stream": packets_per_stream,
             "tick_ms": TICK_MS,
             "send_interval_ms": SEND_INTERVAL_TICKS * TICK_MS,
             "new_link_cap": NEW_LINK_CAP,
-            "handover_start_ms": handover_start_tick * TICK_MS,
+            "handover_start_ms": handover_start_ms,
         },
         "link_delay_ticks": link_delay_ticks,
         "events": events,
@@ -421,9 +457,7 @@ def _build_result(
                 "new_link": st.new_link,
                 "is_moving": st.is_moving,
                 "handover_outcome": st.handover_outcome,
-                "handover_tick": st.handover_tick,
-                "handover_ms": (st.handover_tick * TICK_MS
-                                if st.handover_tick is not None else None),
+                "handover_ms": st.handover_ms,
                 "delivered_count": st.delivered_count,
             }
             for st in streams.values()
@@ -444,9 +478,9 @@ def _build_result(
         "handover": {
             "moving_stream": moving_stream,
             "outcome": mv.handover_outcome,
-            "handover_start_ms": handover_start_tick * TICK_MS,
-            "finish_ms": (mv.handover_tick * TICK_MS
-                          if mv.handover_tick is not None else None),
+            "handover_start_ms": handover_start_ms,
+            "deadline_end_ms": handover_start_ms + deadline_ms,
+            "finish_ms": mv.handover_ms,
         },
         "checks": checks,
         "ok": overall,
